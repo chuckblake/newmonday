@@ -1,0 +1,12 @@
+{
+  "displayname": "NEW MONDAY",
+  "author": "Chuck Blake",
+  "what": "A 1983 dance-floor kit: a drum machine with rolls, a snapping bass synth, a picked bass guitar model, a synced lead, poly, strings, choir and bell on four tracks, with a sequencer, one-key chords, chorus, an echo in time and a gated reverb. All made in code, no samples.",
+  "kinds": [
+    "groove"
+  ],
+  "sounds": "none",
+  "image": "assets/cover.png",
+  "color": "#246EFF",
+  "play": "https://chuckblake.com/newmonday/"
+}
