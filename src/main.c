@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* NEW MONDAY: a 1983 dance-floor kit for the M-VAVE FM-1: a drum machine, a bass synth, a bass guitar, a synced
- * lead, a poly synth, strings, a choir and a bell, on four tracks.
+/* NEW MONDAY: an electro box for the M-VAVE FM-1, New York 1983: an 808, a synth bass, stabs, a hit, strings, a synced
+ * lead and more, on four tracks.
  *
  *   keys          play the selected track's instrument (in the scale, if one is set)
  *   SELECT, SEL   the track, 1 to 4           PRESETS   its instrument
@@ -19,7 +19,7 @@
  *   HOME          back; again: the DISK (your saved song, three songs to start from, a blank one)
  *   SAVE          writes the song to flash
  *
- * Every sound is made in code (engine.c). This file: the sequencer (in audio()), the panel and the screen (in loop()). */
+ * The sound is engine.c (an 808 model from X0X, a synth voice from OberVave's parts). This file: the sequencer (in audio()), the panel and the screen (in loop()). */
 #include "newmonday.h"
 
 typedef struct {
@@ -340,16 +340,16 @@ static struct {
   uint8_t on, key, note;
 } strum[12]; /* a strummed chord's later notes, waiting their turn */
 
-static const char *const INST_NAME[I_COUNT] = {"KIT", "MONO", "PICK", "SYNC", "POLY", "STRINGS", "CHOIR", "BELL"};
-static const char *const INST_SHORT[I_COUNT] = {"KIT", "MONO", "PICK", "SYNC", "POLY", "STRNG", "CHOIR", "BELL"};
-static const char *const INST_LATIN[I_COUNT] = {"drum machine", "bass synth", "bass guitar", "synced lead", "poly synth", "string machine", "choir", "fm bell"};
+static const char *const INST_NAME[I_COUNT] = {"KIT", "BASS", "SUB", "STAB", "HIT", "STRINGS", "SYNC", "ZAP"};
+static const char *const INST_SHORT[I_COUNT] = {"KIT", "BASS", "SUB", "STAB", "HIT", "STRNG", "SYNC", "ZAP"};
+static const char *const INST_LATIN[I_COUNT] = {"808 drums", "synth bass", "deep bass", "brass stab", "big hit", "string pad", "sync lead", "laser"};
 static const char *const CHORD_NAME[4] = {"SINGLE", "FIFTH", "TRIAD", "FULL"};
 static const char *const ROMAN[TRACKS] = {"1", "2", "3", "4"};
 static const char *const MODE_NAME[7] = {"FREE", "MAJOR", "DORIAN", "PHRYG", "LYDIAN", "MIXO", "MINOR"};
 static const char *const NOTE_NAME[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
 static const char *const ARP_NAME[5] = {"", "ARP UP", "ARP DOWN", "ARP U-D", "ARP DICE"};
 static const char *const FX_NAME[7] = {"STUTTER", "LOWPASS", "HIPASS", "CRUSH", "CHOP", "WASH", "THROW"};
-static const char *const KIT_NAME[KIT_SOUNDS] = {"KICK", "SNARE", "RIM", "CLAP", "HAT", "OPEN HAT", "TOM LOW", "TOM MID", "TOM HIGH", "CRASH", "COWBELL", "TAMBOURINE"};
+static const char *const KIT_NAME[KIT_SOUNDS] = {"BASS DRUM", "SNARE", "RIM SHOT", "CLAP", "CLOSED HAT", "OPEN HAT", "LOW TOM", "MID TOM", "HIGH TOM", "CYMBAL", "COWBELL", "MARACAS", "LOW CONGA", "MID CONGA", "HIGH CONGA", "CLAVES"};
 static const uint16_t MODE_MASK[7] = {0xFFF, 0xAB5, 0x6AD, 0x5AB, 0xAD5, 0x6B5, 0x5AD};
 static const uint8_t FXKEY[7] = {0, 2, 4, 5, 7, 9, 11}; /* the first seven white keys, from F */
 
@@ -359,18 +359,18 @@ static const char *const SPRITE[I_COUNT][16] = {
    "k..............k", "k.nnn.nnn.nnn..k", "k.nnn.nnn.nnn..k", "k..............k", "k.wwwwwwwwwww..k", "k..............k", "kkkkkkkkkkkkkkkk", "................"},
   {"................", "................", "kkkkkkkkkkkkkkkk", "k.r..g..b..p...k", "k.r..g..b..p...k", "k..............k", "kkkkkkkkkkkkkkkk", "kwkwkwwkwkwkwwkk",
    "kwkwkwwkwkwkwwkk", "kwkwkwwkwkwkwwkk", "kwwwwwwwwwwwwwwk", "kwwwwwwwwwwwwwwk", "kkkkkkkkkkkkkkkk", "................", "................", "................"},
-  {"..............kk", ".............kkk", "............kyk.", "...........kyk..", "..........kyk...", ".........kyk....", "........kyk.....", ".......kyk......",
-   "..kk..kyk.......", ".krrkkyk........", "krrrrrk.........", "krrrwrrk........", "krrrrrrk........", ".krrrrk.k.......", "..kkkk..........", "................"},
-  {"................", "...b....b....b..", "..bb...bb...bb..", ".b.b..b.b..b.b..", "b..b.b..b.b..b..", "...bb...bb...b..", "...b....b....b..", "................",
-   "................", "......g.......g.", "....ggg.....ggg.", "..gg..g...gg..g.", "gg....g.gg....g.", "......gg......g.", "................", "................"},
+  {"................", "................", "....rrr.........", "...r...r........", "..r.....r.......", ".r.......r......", "r.........r....r", "...........r..r.",
+   "............rr..", "................", "..bbbbbbbbbbbb..", "..bbbbbbbbbbbb..", "................", "................", "................", "................"},
   {"................", "................", "..rr............", "..rr..gg........", "..rr..gg..bb....", "..rr..gg..bb..pp", "..rr..gg..bb..pp", "..rr..gg..bb..pp",
    "..rr..gg..bb..pp", "..rr..gg..bb..pp", "..rr..gg..bb..pp", "..rr..gg..bb..pp", "kkkkkkkkkkkkkkkk", "................", "................", "................"},
+  {"................", ".......g........", "..g....g....g...", "...g...g...g....", "....g..g..g.....", ".....gpppg......", "..ggggpwpgggg...", ".....gpppg......",
+   "....g..g..g.....", "...g...g...g....", "..g....g....g...", ".......g........", "................", "................", "................", "................"},
   {"................", "..b....b....b...", ".b.b..b.b..b.b..", "b...bb...bb...b.", "................", "..g....g....g...", ".g.g..g.g..g.g..", "g...gg...gg...g.",
    "................", "..p....p....p...", ".p.p..p.p..p.p..", "p...pp...pp...p.", "................", "................", "................", "................"},
-  {"................", "..kk....kk......", ".kyyk..kyyk..kk.", ".kyyk..kyyk.kyyk", ".kkkk..kkkk.kyyk", "..kk....kk..kkkk", ".kbbk..kbbk..kk.", "kbbbbkkbbbbkkbbk",
-   "kbbbbkkbbbbkbbbb", "kbbbbkkbbbbkbbbb", "kbbbbkkbbbbkbbbb", "kkkkkkkkkkkkkkkk", "................", "................", "................", "................"},
-  {".......kk.......", "......kggk......", ".....kggggk.....", "....kggggggk....", "....kggggggk....", "...kggggggggk...", "...kggggggggk...", "...kggggggggk...",
-   "..kggggggggggk..", "..kggggggggggk..", ".kggggggggggggk.", ".kkkkkkkkkkkkkk.", "......kggk......", "......kggk......", ".......kk.......", "................"},
+  {"................", "...b....b....b..", "..bb...bb...bb..", ".b.b..b.b..b.b..", "b..b.b..b.b..b..", "...bb...bb...b..", "...b....b....b..", "................",
+   "................", "......g.......g.", "....ggg.....ggg.", "..gg..g...gg..g.", "gg....g.gg....g.", "......gg......g.", "................", "................"},
+  {"................", "..........ggg...", ".........ggg....", "........ggg.....", ".......ggg......", "......ggggggg...", ".........ggg....", "........ggg.....",
+   ".......ggg......", "......ggg.......", ".....ggg........", "....gg..........", "...g............", "................", "................", "................"},
 };
 
 static void sprite(int inst, int x, int y, int scale) {
@@ -592,7 +592,7 @@ static void draw_home(void) {
     e = put(e, "+");
   }
   put_int(e, T->octave);
-  text(104, 110, inst == I_KIT ? "12 SOUNDS" : b, INK, FONT_SMALL);
+  text(104, 110, inst == I_KIT ? "16 SOUNDS" : b, INK, FONT_SMALL);
   if (song.arp) {
     const char *a = inst == I_KIT ? "ROLL" : ARP_NAME[song.arp];
     text(232 - text_width(a, FONT_SMALL), 110, a, GREEN, FONT_SMALL);
@@ -729,7 +729,7 @@ static void draw_all(void) {
 
 /* ---- songs in and out */
 static void stage_blank(void) {
-  static const track_t T0[TRACKS] = {{I_KIT, 64, 64, 104, 0, 0, 0, 0}, {I_MONO, 62, 48, 100, -1, 0, 0, 0}, {I_SYNC, 60, 60, 76, 0, 0, 0, 0}, {I_CHOIR, 72, 70, 84, 0, 0, 0, 0}};
+  static const track_t T0[TRACKS] = {{I_KIT, 64, 64, 100, 0, 0, 0, 0}, {I_BASS, 64, 64, 100, -1, 0, 0, 0}, {I_STAB, 64, 64, 90, 0, 0, 0, 0}, {I_STRINGS, 64, 64, 84, 0, 0, 0, 0}};
   uint8_t *p = (uint8_t *)&stage;
   for (uint32_t i = 0; i < sizeof stage; i++) {
     p[i] = 0;

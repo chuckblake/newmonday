@@ -44,6 +44,10 @@ APP_SLOT = fm1pkg_make.APP_SLOT
 LOADER_LOAD = 0x01C0A800
 LOADER_NAME = b"usb_hid_ota.bin"  # the file name the SPL looks for
 CFLAGS = ["-Os", "-ffunction-sections", "-fno-builtin", "-Wall", "-Wno-unused-function"]
+# NEW MONDAY: the app's own sources (src/) may use float: the AC79 has a single-precision FPU. These are X0X's flags
+# (the JieLi SDK's own); no fused multiply-add, so the emulator and the chip compute the same. No double: there is
+# no hardware for it and no library, so a double fails the link.
+FPU = ["-mcpu=r3", "-mfprev1", "-ffp-contract=off"]
 INCLUDES = ["-Iplatform", "-Iplatform/hal", "-Iplatform/src", "-Iplatform/gen"]
 LINE = re.compile(r"^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2} )+)\s*\t(.*)$")
 
@@ -131,6 +135,7 @@ def build_wasm(cfg):
       "clang",
       "--target=wasm32",
       "-O2",
+      "-ffp-contract=off",
       "-nostdlib",
       "-fno-builtin",
       "-Wall",
@@ -216,7 +221,7 @@ def build_app(cfg):
     cmds.append(("cc", "-c", s, "-o", objs[-1]))
   for s in [PLAT / "fm1.c", *sources()]:
     objs.append(FW / (("platform_" if s.parent == PLAT else "app_") + s.stem + ".o"))
-    cmds.append(("cc", *flags, "-c", s, "-o", objs[-1]))
+    cmds.append(("cc", *flags, *([] if s.parent == PLAT else FPU), "-c", s, "-o", objs[-1]))
   tc_all(*cmds)
   elf = FW / "firmware.elf"
   try:
@@ -258,7 +263,7 @@ def build_app(cfg):
 LINK_HINTS = [
   (
     r"__(?:float|fix|extend|trunc)\w*|__(?:add|sub|mul|div|neg|cmp|eq|ne|lt|le|gt|ge|un)[sd]f[23]\b",
-    "float or double: the FM-1 has no FPU and no float library. Use integers (fixed point, e.g. Q15)",
+    "a double, or float maths from a library: the FM-1's FPU is single precision and there is no libm. Use float (1.0f, not 1.0) and src/dsp/fastmath.h",
   ),
   (r"__u?(?:div|mod)di3\b", "a 64-bit division or modulo: there is no libgcc on the FM-1. Shift, or divide 32-bit values"),
   (

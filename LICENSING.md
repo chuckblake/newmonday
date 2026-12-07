@@ -38,10 +38,19 @@ terms (FM-1 devices only), as `platform/mvave/LICENSE.md` and `platform/mvave/TH
 and `bridge.h` are foma's; `tools/mvpack.py` is a Python port of fm1_open's `sdk/Package.cs` (MIT, kagaimiq and
 M-VAVE).
 
-NEW MONDAY: `src/` (the sound engine, the sequencer, the screen, the pictures, the three songs), `tools/songs.py`,
-`tests/`, `assets/` and `firmware.json`, Copyright (C) 2026 Chuck Blake, written with Claude (Anthropic), from
-[TROBAR](https://github.com/chuckblake/trobar) on [foma](https://github.com/konsumer/foma) (commit 885100f). There are
-no samples: every sound is made in code. No recording, factory sound or song of anyone else is in it.
+NEW MONDAY: `src/main.c`, `src/engine.c`, `src/newmonday.h` (the sequencer, the screen, the pictures, the sounds'
+settings, the three songs), `tools/songs.py`, `tests/`, `assets/` and `firmware.json`, Copyright (C) 2026 Chuck Blake,
+written with Claude (Anthropic), from [TROBAR](https://github.com/chuckblake/trobar) on
+[foma](https://github.com/konsumer/foma) (commit 885100f).
+
+| In `src/dsp/` | From | Licence |
+| --- | --- | --- |
+| `drum808.c`, `drum808.h`, `fastmath.h`, `x0x_param.h`, unchanged | [X0X](https://github.com/charlesvestal/fm1-x0x) (commit 37dbb02), Copyright (C) 2026 Charles Vestal; the engine is a port of [8W8](https://github.com/athousanddetails/schwung-8W8) (athousanddetails and Gustavo Lima, GPL-3.0); its rim shot is Yoshinosuke Horiuchi's sc808 (MIT); the metal bank's step after [Optimist](https://github.com/w0ts/optimist) (GPL-3.0-only) | GPL-3.0-only |
+| `obv_dsp.h`, `obv_tables.h`, unchanged | [OberVave](https://github.com/zvenson/obervave) (commit 9310ae5), Copyright (C) 2026 zvenson | GPL-3.0-only |
+
+`src/engine.c`'s `env_tick`, `voice_block` and `voice_render` are adapted from OberVave's `obv_engine.h` (zvenson,
+GPL-3.0-only). The FPU build flags in `tools/build.py` are X0X's. There are no samples: every sound is made in code.
+No recording, factory sound or song of anyone else is in it.
 
 ## Third-party material
 

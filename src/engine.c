@@ -1,63 +1,38 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* NEW MONDAY's sound: ten voices shared by four tracks, everything made in code (no samples), in integers.
+/* NEW MONDAY's sound. Two engines by other hands do the hard part, and this file plays them:
  *
- *   KIT      a 1980s drum machine's twelve sounds, drawn rather than sampled: a sweep and filtered noise each
- *            (the tambourine: many small things colliding, after Perry Cook's PhISEM)
- *   MONO     the bass synth: two saws and a square below them into a four-pole ladder filter that snaps
- *            shut; one note at a time, sliding when notes overlap
- *   PICK     a bass guitar as a string model (Karplus-Strong): plucked with a pick near the bridge
- *   SYNC     a hard-synced oscillator swept by an envelope: the bright blip
- *   POLY     two saws and a pulse through a filter with its own envelope: brass, pads
- *   STRINGS  three saws that drift apart, slow to start
- *   CHOIR    two saws through three vowel formants: the "aah" of a tape choir, without the tape
- *   BELL     two-operator FM with a falling index
+ *   KIT    the TR-808 as circuit models: X0X's drum808 (Charles Vestal), a port of 8W8 (athousanddetails and
+ *          Gustavo Lima), after the service notes and Werner, Abel and Smith's papers. src/dsp/drum808.c,
+ *          unchanged. It is floating point: the FM-1's chip has a single-precision FPU.
+ *   the synths: six voices of two oscillators (saw, pulse, hard sync), a 24 dB ladder or a 12 dB state-variable
+ *          filter, two envelopes with analog curves and a slow drift, built from OberVave's parts (zvenson):
+ *          src/dsp/obv_dsp.h and its tables, unchanged; the voice below follows OberVave's voice_block and
+ *          voice_render, cut down to what seven fixed sounds need.
  *
- * After the voices: punch-in effects, a chorus (not on the drums), an echo in time, a reverb the drums can gate. */
+ * After them: punch-in effects, a chorus (not on the drums), an echo in time, a reverb the drums can gate.
+ * Everything here runs in audio(). */
 #include "newmonday.h"
+#include "dsp/obv_dsp.h"
+#include "dsp/drum808.h"
 
-#define NV 10
-#define KSN 1024u
-#define KSM (KSN - 1u)
+#define NV 6
 #define FULL (1 << 30)
 #define CHUNK 128u
-
-typedef struct {
-  uint8_t state; /* 0 free, 1 held, 2 released */
-  uint8_t inst, note, track, kit, flam;
-  uint16_t w;
-  uint32_t age, t, quiet, gapc;
-  int32_t gain;            /* Q15 */
-  int32_t env, e1, e2, e3; /* Q30 */
-  uint32_t ph, ph2, ph3, inc, inc_t;
-  int32_t per; /* the period in frames, Q16 */
-  int32_t k;   /* the saw's scale */
-  int32_t s[8];
-  int32_t nf, nf_t;
-} voice_t;
-
-static voice_t vc[NV];
-static int16_t ks[NV][KSN];
-static uint32_t age_ctr;
-static uint32_t rng = 0x2545F491u;
 
 volatile uint8_t eng_fx;
 volatile uint32_t eng_step_len = 6615;
 
-static inline int32_t noise(void) { /* -32768..32767 */
-  rng ^= rng << 13;
-  rng ^= rng >> 17;
-  rng ^= rng << 5;
-  return (int32_t)(rng & 0xFFFFu) - 32768;
-}
+static uint32_t rng = 0x2545F491u;
+static inline int32_t noise(void) { return (int32_t)(xorshift(&rng) & 0xFFFFu) - 32768; }
 
-/* e towards t; r: the time constant is 2^(r/2) frames (20: 23 ms, 24: 93 ms, 28: 0.37 s, 32: 1.5 s) */
+/* e towards t; r: the time constant is 2^(r/2) frames (20: 23 ms, 24: 93 ms, 28: 0.37 s) */
 static inline int32_t slew(int32_t e, int32_t t, int r) {
   int32_t d = t - e;
   int k = r >> 1;
   return e + ((r & 1) ? (d >> k) - (d >> (k + 2)) : (d >> k));
 }
 
-static inline int32_t fsin(uint32_t phase) { /* fm1.h's sine(), here so that the voices' loops call nothing */
+static inline int32_t fsin(uint32_t phase) { /* a full cycle over 2^32 -> +-32767 (a refined parabola) */
   int32_t x = (int32_t)phase >> 16, ax = x < 0 ? -x : x, y, ay;
   y = (x * (32768 - ax)) >> 13;
   ay = y < 0 ? -y : y;
@@ -69,532 +44,306 @@ static inline int32_t fsin(uint32_t phase) { /* fm1.h's sine(), here so that the
 static inline int32_t sat16(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767
                                                                                : v; }
 
-static int32_t period_q16(uint32_t inc) { /* 2^32 / inc, without a 64-bit division */
-  uint32_t q, r, d, f;
-  if (inc < 65536u) {
-    inc = 65536u;
-  }
-  q = 0xFFFFFFFFu / inc;
-  r = 0xFFFFFFFFu % inc;
-  d = inc >> 16;
-  f = r / d;
-  return (int32_t)((q << 16) | (f > 65535u ? 65535u : f));
-}
-
 static inline uint32_t hz_inc(uint32_t hz) { return hz * 97391u; } /* 2^32 / 44100 */
 
-static inline int32_t fcoef(int32_t hz) { /* a state-variable filter's f, Q15; it stays stable below ~3.4 kHz */
-  int32_t f = (hz * 299) >> 6;
-  return f > 16000 ? 16000 : f < 60 ? 60
-                                    : f;
-}
-
-static inline int32_t knob_hz(int tone, int low) { /* a knob as a cutoff: low Hz at 0, an octave every 16 */
-  return ((low << (tone >> 4)) * (16 + (tone & 15))) >> 4;
-}
-
-/* a saw with little aliasing: the difference of a parabola (DPW). k = the period in frames, Q6 */
-static inline int32_t dpw(uint32_t ph, int32_t *prev, int32_t k) {
-  int32_t x = (int32_t)ph >> 16, p = x * x, d = p - *prev;
-  *prev = p;
-  return ((d >> 10) * k) >> 13;
-}
-
-#define SVF(low, band, in, f, q) \
-  do { \
-    int32_t hi_; \
-    (low) += ((f) * (band)) >> 15; \
-    hi_ = (in) - (low) - (((q) * (band)) >> 15); \
-    (band) += ((f) * hi_) >> 15; \
-    (band) = (band) > 60000 ? 60000 : (band) < -60000 ? -60000 \
-                                                      : (band); \
-  } while (0)
-
-/* ---- the kit: tone (a sweep, sine / square / FM) + filtered noise, each with its own decay */
+/* ---- the sounds: what a 1983 poly's panel would be set to. Times are 0..127 on OberVave's scale
+ * (0: 0.5 ms, 32: 6 ms, 64: 73 ms, 96: 0.9 s, 127: 10 s); cut is in semitones (60: 262 Hz, 84: 1 kHz, 108: 4 kHz) */
 typedef struct {
-  uint16_t f0, f1;    /* tone, Hz: from, to */
-  uint8_t ps, wave;   /* the sweep's speed (slew code); 0 sine, 1 square, 2 FM */
-  uint8_t tl, td;     /* tone: level, decay (slew code) */
-  uint8_t fm, fi, fd; /* FM: ratio x 4, index, its decay */
-  uint8_t nl, nd, nm; /* noise: level, decay; 0 low-pass, 1 band-pass, 2 high-pass */
-  uint16_t n0, n1;    /* its filter, Hz: from, to */
-  uint8_t ns, nq;     /* that sweep's speed; damping (255 flat .. 30 whistling) */
-  uint8_t flam, gap;  /* hits after the first, and the ms between them */
-} kit_t;
+  uint8_t w1, w2;         /* OSC_SAW, OSC_PLS, or both */
+  uint8_t l1, l2, nz;     /* levels 0..127: oscillator 1, 2, noise */
+  int8_t semi2, fine2;    /* oscillator 2 against 1: semitones, and 1/128ths of one */
+  uint8_t sync;           /* 2 is reset by 1 */
+  int8_t env_o2, env_p;   /* the filter envelope to oscillator 2's pitch, and to both (semitones at full) */
+  uint8_t pw, pwm;        /* pulse width 0..127 (64 square); the LFO on it */
+  uint8_t lad;            /* 1: the 24 dB ladder; 0: 12 dB */
+  uint8_t cut, reso;      /* cutoff (semitones), resonance 0..127 */
+  int8_t fenv;            /* the filter envelope's reach, semitones */
+  uint8_t keytrk;         /* 0..127: how far the cutoff follows the key */
+  uint8_t fa, fd, fs, fr; /* filter envelope */
+  uint8_t aa, ad, as, ar; /* amp envelope */
+  uint8_t lfo, vib;       /* LFO rate (LFO_INC's scale), vibrato depth */
+  uint8_t drive;          /* into the filter, 0..127 */
+  uint8_t mono, glide;    /* one voice that slides between overlapping notes */
+  uint8_t dual;           /* a second voice a note, this many 1/256ths of a semitone apart */
+  uint8_t vol;
+} patch_t;
 
-enum { K_KICK,
-       K_SNARE,
-       K_RIM,
-       K_CLAP,
-       K_HATC,
-       K_HATO,
-       K_TOML,
-       K_TOMM,
-       K_TOMH,
-       K_CRASH,
-       K_BELL,
-       K_TAMB };
-
-static const kit_t KIT[KIT_SOUNDS] = {
-  /* f0    f1  ps wv   tl  td  fm   fi  fd   nl  nd nm    n0    n1  ns   nq fl gap */
-  {190, 48, 15, 0, 225, 25, 0, 0, 0, 90, 15, 0, 3000, 400, 16, 255, 0, 0},         /* KICK: a fast drop, a click on top */
-  {230, 175, 15, 0, 150, 22, 0, 0, 0, 235, 23, 1, 3200, 2400, 22, 210, 0, 0},      /* SNARE */
-  {1750, 1650, 16, 1, 150, 15, 0, 0, 0, 120, 14, 1, 3000, 3000, 20, 150, 0, 0},    /* RIM */
-  {0, 0, 16, 0, 0, 16, 0, 0, 0, 250, 23, 1, 1250, 1100, 22, 95, 3, 9},             /* CLAP: four hands, not quite together */
-  {5200, 5200, 16, 2, 60, 17, 7, 255, 20, 215, 18, 2, 8200, 8200, 20, 255, 0, 0},  /* HAT, closed */
-  {5200, 5200, 16, 2, 60, 26, 7, 255, 27, 200, 27, 2, 8200, 8200, 20, 255, 0, 0},  /* HAT, open */
-  {125, 82, 20, 0, 165, 27, 0, 0, 0, 50, 17, 0, 1200, 600, 20, 255, 0, 0},         /* TOM, low */
-  {180, 120, 20, 0, 165, 26, 0, 0, 0, 50, 17, 0, 1500, 800, 20, 255, 0, 0},        /* TOM, mid */
-  {255, 175, 20, 0, 165, 25, 0, 0, 0, 50, 17, 0, 1800, 1000, 20, 255, 0, 0},       /* TOM, high */
-  {3400, 3300, 26, 2, 90, 31, 7, 255, 31, 170, 31, 2, 6500, 6500, 20, 255, 0, 0},  /* CRASH */
-  {560, 560, 16, 2, 105, 23, 6, 150, 24, 0, 16, 0, 0, 0, 20, 255, 0, 0},           /* COWBELL */
-  {0, 0, 16, 0, 0, 16, 0, 0, 0, 0, 16, 0, 0, 0, 20, 255, 0, 0},                    /* TAMBOURINE (r_shake) */
+static const patch_t PATCH[I_COUNT] = {
+  [I_BASS] = {OSC_SAW, OSC_PLS, 110, 90, 0, -12, 3, 0, 0, 0, 64, 0, 1, 46, 30, 34, 40, 0, 60, 16, 52, 2, 66, 104, 48, 0, 0, 50, 1, 40, 0, 118},
+  [I_SUB] = {OSC_SAW, OSC_PLS, 118, 0, 0, 0, 0, 0, 0, 0, 64, 0, 1, 70, 8, 10, 120, 0, 54, 0, 56, 3, 98, 70, 74, 0, 0, 56, 1, 30, 0, 127},
+  [I_STAB] = {OSC_SAW, OSC_SAW, 100, 100, 0, 0, 9, 0, 0, 0, 64, 0, 0, 62, 34, 36, 40, 10, 76, 28, 70, 5, 84, 92, 72, 60, 0, 30, 0, 0, 0, 104},
+  [I_HIT] = {OSC_SAW, OSC_SAW | OSC_PLS, 105, 95, 44, 7, 6, 0, 0, 1, 50, 0, 0, 82, 20, 20, 30, 0, 70, 0, 64, 0, 80, 0, 66, 0, 0, 46, 0, 0, 12, 84},
+  [I_STRINGS] = {OSC_SAW, OSC_PLS, 96, 92, 0, 0, 7, 0, 0, 0, 52, 70, 0, 74, 8, 8, 30, 70, 90, 100, 90, 84, 92, 112, 94, 66, 6, 0, 0, 0, 0, 100},
+  [I_SYNC] = {OSC_SAW, OSC_SAW, 0, 118, 0, 12, 0, 1, 34, 0, 64, 0, 0, 100, 10, 0, 40, 0, 84, 16, 76, 2, 88, 84, 60, 76, 3, 20, 0, 0, 0, 122},
+  [I_ZAP] = {OSC_SAW, OSC_PLS, 110, 60, 0, 0, 4, 0, 0, 40, 64, 0, 1, 88, 92, 14, 30, 0, 58, 0, 50, 0, 66, 0, 50, 0, 0, 30, 0, 0, 0, 124},
 };
 
-static void kit_trig(voice_t *v, const kit_t *K) {
-  v->e1 = v->e2 = v->e3 = FULL;
-  v->inc = hz_inc(K->f0);
-  v->inc_t = hz_inc(K->f1);
-  v->nf = (int32_t)K->n0 << 8;
-  v->nf_t = (int32_t)K->n1 << 8;
-  v->ph = 0;
+/* ---- envelopes: OberVave's env_tick, analog RC curves per control block, level Q24 */
+#define ENV_ONE (1 << 24)
+#define LEVEL_FLOOR 2048
+enum { E_IDLE,
+       E_ATT,
+       E_DEC,
+       E_SUS,
+       E_REL };
+typedef struct {
+  uint32_t stage;
+  int32_t level;
+} env_t;
+
+static inline void env_tick(env_t *e, uint32_t a, uint32_t d, int32_t sus, uint32_t r, int32_t gate) {
+  int32_t k, target;
+  if (gate && e->stage >= E_REL) {
+    e->stage = E_ATT;
+  }
+  if (!gate && e->stage && e->stage < E_REL) {
+    e->stage = E_REL;
+  }
+  switch (e->stage) {
+    case E_ATT:
+      k = (int32_t)ENV_K_ATT[a];
+      target = ENV_ONE + (ENV_ONE * 3 >> 3); /* aims at 1.3, stops at 1.0 */
+      e->level += (int32_t)(((int64_t)(target - e->level) * k) >> 24);
+      if (e->level >= ENV_ONE) {
+        e->level = ENV_ONE;
+        e->stage = E_DEC;
+      }
+      break;
+    case E_DEC:
+      k = (int32_t)ENV_K_DEC[d];
+      e->level += (int32_t)(((int64_t)(sus - e->level) * k) >> 24) - 16;
+      if (e->level <= sus + 64) {
+        e->level = sus;
+        e->stage = E_SUS;
+      }
+      break;
+    case E_SUS:
+      e->level = sus;
+      break;
+    case E_REL:
+      k = (int32_t)ENV_K_DEC[r];
+      e->level += (int32_t)(((int64_t)(0 - e->level) * k) >> 24) - 32;
+      if (e->level < LEVEL_FLOOR) {
+        e->level = 0;
+        e->stage = E_IDLE;
+      }
+      break;
+    default:
+      e->level = 0;
+  }
 }
 
 /* ---- voices */
-static void voice_clear(voice_t *v) {
-  uint8_t *p = (uint8_t *)v;
-  for (uint32_t i = 0; i < sizeof *v; i++) {
-    p[i] = 0;
+typedef struct {
+  osc_t o1, o2;
+  uint32_t noise, age, lfo_ph, blocks;
+  env_t fe, ae;
+  svf_state_t f1;
+  svf_coef_t c1;
+  lad_state_t lad;
+  lad_coef_t lc;
+  uint32_t inc1, inc2, pw1, pw2;
+  int32_t amp0, amp1;         /* Q15 at the control block's start and end */
+  int32_t pitch16, target16;  /* Q16 semitones: the glide */
+  int32_t det8, drift;        /* the second voice's offset; the slow random walk */
+  uint8_t on, gate, fresh, note, vel, track, inst;
+} voice_t;
+
+static voice_t vc[NV];
+static uint32_t age_ctr, ctl_pos; /* ctl_pos: where in the 16-frame control block the next frame falls */
+static const int16_t CARD_TUNE8[NV] = {-5, 4, 2, -4, 5, -2}; /* each voice card a few cents out, as they were */
+static const int16_t CARD_CUT8[NV] = {-200, 170, 80, -250, 40, 220};
+
+static int clamp7(int v) { return v < 0 ? 0 : v > 127 ? 127 : v; }
+
+static void voice_block(voice_t *v, int card) {
+  const patch_t *P = &PATCH[v->inst];
+  const track_t *T = &song.trk[v->track];
+  int len = ((int)T->length - 64) / 2;
+  int32_t fenv, lfo, p8, p2, cut, a, d;
+  if (v->pitch16 != v->target16) { /* glide */
+    int32_t diff = v->target16 - v->pitch16;
+    v->pitch16 += (int32_t)(((int64_t)diff * GLIDE_K[P->glide]) >> 16);
+    if (!P->glide || (diff > -64 && diff < 64)) {
+      v->pitch16 = v->target16;
+    }
+  }
+  env_tick(&v->fe, P->fa, (uint32_t)clamp7(P->fd + len), P->fs * (ENV_ONE / 127), (uint32_t)clamp7(P->fr + len), v->gate);
+  env_tick(&v->ae, P->aa, (uint32_t)clamp7(P->ad + len), P->as * (ENV_ONE / 127), (uint32_t)clamp7(P->ar + len), v->gate);
+  fenv = v->fe.level >> 9; /* Q15 */
+  v->lfo_ph += LFO_INC[P->lfo];
+  lfo = (int32_t)((v->lfo_ph + 0x40000000u) >> 15);
+  lfo = lfo < 65536 ? lfo - 32768 : 98303 - lfo; /* a triangle */
+  if (v->blocks < 700u) { /* the vibrato comes in after a quarter of a second */
+    lfo = v->blocks < 350u ? 0 : (lfo * (int32_t)(v->blocks - 350u)) / 350;
+    v->blocks++;
+  }
+  v->drift += (int32_t)(xorshift(&v->noise) & 31u) - 16; /* a slow random walk on the pitch */
+  v->drift -= v->drift >> 11;
+  p8 = (v->pitch16 >> 8) + v->det8 + CARD_TUNE8[card] + (v->drift >> 4) + ((lfo * P->vib) >> 13) + ((fenv * P->env_p * 256) >> 15);
+  p2 = p8 + P->semi2 * 256 + P->fine2 * 2 + ((fenv * P->env_o2 * 256) >> 15);
+  v->inc1 = pitch_inc(p8);
+  v->inc2 = pitch_inc(p2);
+  d = (lfo * P->pwm) >> 7;
+  v->pw1 = v->pw2 = (uint32_t)(((int32_t)P->pw << 25) + (1 << 24) + d * 20000);
+  cut = ((int32_t)P->cut << 8) + ((int)T->tone - 64) * 96 + ((fenv * P->fenv * 256) >> 15) + ((((int32_t)v->note - 60) * P->keytrk * 256) >> 7) + (((int32_t)v->vel - 100) * 12) + CARD_CUT8[card] + (v->drift >> 1);
+  if (P->lad) {
+    lad_coef(&v->lc, cut, (P->reso * 4200) >> 7);
+  } else {
+    svf_coef(&v->c1, cut, 8192 - (P->reso * 8400) / 127);
+  }
+  v->amp0 = v->amp1;
+  a = (int32_t)(((int64_t)(v->ae.level >> 9) * (16000 + v->vel * 132)) >> 15); /* velocity: half to full */
+  v->amp1 = (a * (((int32_t)P->vol * P->vol) >> 2) >> 12) * ((int32_t)T->volume + 1) >> 7;
+  if (v->ae.stage == E_IDLE && !v->gate) {
+    v->on = 0;
   }
 }
 
-static voice_t *alloc(int track, int note, int inst) {
+/* frames [pos, pos + n) of the control block: oscillators -> mix -> drive -> filter -> amp (OberVave's voice_render) */
+static void voice_render(voice_t *v, int32_t *out, uint32_t pos, uint32_t n) {
+  const patch_t *P = &PATCH[v->inst];
+  uint32_t inc1 = v->inc1, inc2 = v->inc2, d1 = inc1 >> 15, d2 = inc2 >> 15, ww1 = P->w1, ww2 = P->w2;
+  int32_t amp0 = v->amp0, da = v->amp1 - v->amp0;
+  int32_t l1 = (P->l1 * P->l1) >> 7, l2 = (P->l2 * P->l2) >> 7, ln = (P->nz * P->nz) >> 7;
+  int32_t drv = 4096 + (P->drive * P->drive * 15 * 4096 / 16129);
+  int32_t hw1 = (ww1 & OSC_SAW ? -65536 : 0) + (ww1 & OSC_PLS ? -65536 : 0);
+  int32_t hw2 = (ww2 & OSC_SAW ? -65536 : 0) + (ww2 & OSC_PLS ? -65536 : 0);
+  for (uint32_t i = 0; i < n; i++) {
+    int32_t s1, s2, mix, lp, bp, hp, y, rt = -1;
+    s1 = osc_step(&v->o1, inc1, d1, v->pw1, ww1, hw1, -1);
+    if (P->sync && v->o1.ph < inc1 && d1) {
+      rt = (int32_t)(v->o1.ph / d1);
+    }
+    s2 = osc_step(&v->o2, inc2, d2, v->pw2, ww2, hw2, rt);
+    mix = s1 * l1 + s2 * l2;
+    if (ln) {
+      mix += ((int32_t)(xorshift(&v->noise) >> 16) - 32768) * ln;
+    }
+    mix >>= 7;
+    mix = sat_in(((mix >> 3) * drv) >> 9);
+    if (P->lad) {
+      y = lad_step(&v->lc, &v->lad, mix);
+    } else {
+      svf_step(&v->c1, &v->f1, mix, &lp, &bp, &hp);
+      y = lp;
+    }
+    y = sat_knee(y);
+    y = (y * (amp0 + ((da * (int32_t)(pos + i)) >> 4))) >> 16;
+    out[i] += y;
+  }
+}
+
+static voice_t *alloc(void) { /* a silent card, else the longest released, else the oldest */
   voice_t *best = &vc[0];
   uint32_t bs = 0;
   for (int i = 0; i < NV; i++) {
     voice_t *v = &vc[i];
-    if (v->state && v->track == track && v->inst == inst && (v->note == note || inst == I_MONO)) {
-      return v; /* the same note again; or the bass synth, which has one voice */
-    }
-  }
-  for (int i = 0; i < NV; i++) {
-    voice_t *v = &vc[i];
-    uint32_t sc = !v->state ? 0xFFFFFFFFu : ((age_ctr - v->age) >> 2) + (v->state == 2 ? 0x80000000u : 0u);
+    uint32_t sc = !v->on ? 0xFFFFFFFFu : ((age_ctr - v->age) >> 2) + (v->gate ? 0u : 0x80000000u);
     if (sc > bs) {
-      bs = sc;
-      best = v;
+      bs = sc, best = v;
     }
   }
   return best;
 }
 
-static void pick_start(voice_t *v, int tone, int vel) { /* the string as the pick leaves it */
-  int16_t *b = ks[v - vc];
-  uint32_t P = (uint32_t)v->per >> 16, at, i;
-  int32_t lp = 0, c = 4000 + tone * 120 + vel * 50, mx = 1, mean = 0;
-  if (P > KSN - 2u) {
-    P = KSN - 2u;
+static void voice_start(voice_t *v, int tr, int inst, int note, int vel, int det8) {
+  int was = v->on && v->inst == inst && v->track == tr;
+  if (!was) { /* another sound's card: its filter and oscillators start from rest */
+    uint8_t *p = (uint8_t *)v;
+    for (uint32_t i = 0; i < sizeof *v; i++) {
+      p[i] = 0;
+    }
+    v->noise = 0x9E3779B9u + (uint32_t)(v - vc) * 7919u;
+    v->o2.ph = v->noise; /* the two oscillators never start together */
+    v->pitch16 = note << 16;
   }
-  at = P / 6u; /* picked a sixth of the way along: every sixth harmonic is missing, which is the twang */
-  for (i = 0; i < KSN; i++) {
-    b[i] = 0;
+  if (!(was && PATCH[inst].mono && v->gate)) { /* (a mono sound slides from a note still held; otherwise it jumps) */
+    v->pitch16 = note << 16;
+    v->fe.stage = v->ae.stage = E_ATT;
+    v->blocks = 0;
   }
-  for (i = 0; i < P; i++) {
-    lp += ((noise() - lp) * c) >> 15;
-    b[i] = (int16_t)(lp >> 1);
-  }
-  for (i = P; i-- > at;) {
-    b[i] = (int16_t)(b[i] - b[i - at]);
-  }
-  for (i = 0; i < P; i++) {
-    mean += b[i];
-  }
-  mean /= (int32_t)P;
-  for (i = 0; i < P; i++) {
-    int32_t a;
-    b[i] = (int16_t)(b[i] - mean);
-    a = b[i] < 0 ? -b[i] : b[i];
-    mx = a > mx ? a : mx;
-  }
-  mx = (13000 << 8) / mx;
-  for (i = 0; i < P; i++) {
-    b[i] = (int16_t)sat16((b[i] * mx) >> 8);
-  }
-  v->w = (uint16_t)P;
-  v->s[0] = v->s[1] = 0;
-  v->quiet = 0;
+  v->target16 = note << 16;
+  v->on = v->gate = v->fresh = 1;
+  v->inst = (uint8_t)inst, v->track = (uint8_t)tr, v->note = (uint8_t)note, v->vel = (uint8_t)vel;
+  v->det8 = det8;
+  v->age = ++age_ctr;
 }
+
+/* ---- the kit: sixteen 808 sounds on eleven tracks, as the machine has them (three toms that switch to congas,
+ * the rim shot to claves, the clap to maracas). A key picks the track and sets its switch */
+static drum808_t d8;
+static uint8_t d8_ready;
+static int32_t d8_gain = 52000;
+static const struct {
+  uint8_t track, sw, swpar;
+} KITMAP[KIT_SOUNDS] = {
+  {D8_BD, 0, 255}, {D8_SD, 0, 255}, {D8_RS, 0, 3}, {D8_CP, 0, 4}, {D8_CH, 0, 255}, {D8_OH, 0, 255}, {D8_LT, 0, 3}, {D8_MT, 0, 3},
+  {D8_HT, 0, 3}, {D8_CY, 0, 255}, {D8_CB, 0, 255}, {D8_CP, 1, 4}, {D8_LT, 1, 3}, {D8_MT, 1, 3}, {D8_HT, 1, 3}, {D8_RS, 1, 3},
+};
 
 void eng_note_on(int tr, int note, int vel) {
   const track_t *T = &song.trk[tr & 3];
-  int inst = T->inst < I_COUNT ? T->inst : 0, same;
-  voice_t *v;
+  int inst = T->inst < I_COUNT ? T->inst : 0;
+  const patch_t *P = &PATCH[inst];
+  voice_t *v = 0;
   tr &= 3;
   if (inst == I_KIT) {
     int idx = ((note - KEY_FIRST_NOTE) % KIT_SOUNDS + KIT_SOUNDS) % KIT_SOUNDS;
-    if (idx == K_HATC) { /* the closed hat shuts the open one */
-      for (int i = 0; i < NV; i++) {
-        if (vc[i].state && vc[i].inst == I_KIT && vc[i].track == tr && vc[i].kit == K_HATO) {
-          vc[i].state = 0;
-        }
-      }
+    if (!d8_ready) {
+      drum808_init(&d8);
+      d8_ready = 1;
     }
-    v = alloc(tr, idx, I_KIT);
-    voice_clear(v);
-    v->state = 1;
-    v->inst = I_KIT;
-    v->track = (uint8_t)tr;
-    v->note = v->kit = (uint8_t)idx;
-    v->age = ++age_ctr;
-    v->gain = vel * (T->volume + 1) * 2;
-    v->flam = KIT[idx].flam;
-    v->gapc = v->flam ? KIT[idx].gap * 44u : 0;
-    kit_trig(v, &KIT[idx]);
-    if (idx == K_TAMB) {
-      v->e2 = 0;
+    if (KITMAP[idx].swpar != 255) {
+      drum808_set(&d8, KITMAP[idx].track, KITMAP[idx].swpar, KITMAP[idx].sw);
     }
+    drum808_trigger(&d8, KITMAP[idx].track, vel > 110 ? 1.0f : D8_VEL_NORMAL + (float)(vel - 92) * 0.004f);
+    d8_gain = 520 * (T->volume + 1);
     return;
   }
-  while (note < 29) {
-    note += 12;
-  }
-  while (note > 103) {
-    note -= 12;
-  }
-  v = alloc(tr, note, inst);
-  same = v->state && v->track == tr && v->inst == inst && (v->note == note || inst == I_MONO) && inst != I_PICK && inst != I_BELL;
-  if (!same) {
-    voice_clear(v);
-  }
-  v->inc_t = note_inc(note);
-  if (!(same && inst == I_MONO && v->state == 1)) { /* (the bass synth slides from a note still held) */
-    v->inc = v->inc_t;
-    if (same && inst == I_MONO) { /* a jump in pitch: the saws' memories must match where they stand, not how they moved */
-      int32_t a0 = (int32_t)(v->ph - v->inc) >> 16, a1 = (int32_t)(v->ph2 - v->inc - (v->inc >> 8)) >> 16;
-      v->s[0] = a0 * a0, v->s[1] = a1 * a1;
+  note = note < 12 ? 12 : note > 120 ? 120
+                                     : note;
+  if (P->mono) {
+    for (int i = 0; i < NV; i++) {
+      if (vc[i].on && vc[i].track == tr && vc[i].inst == inst) {
+        v = &vc[i];
+      }
+    }
+  } else {
+    for (int i = 0; i < NV; i++) { /* the same key again plays its own card (and its second, if it has one) */
+      if (vc[i].on && vc[i].track == tr && vc[i].inst == inst && vc[i].note == note) {
+        voice_start(&vc[i], tr, inst, note, vel, vc[i].det8);
+        v = &vc[i];
+      }
+    }
+    if (v) {
+      return;
     }
   }
-  v->state = 1;
-  v->inst = (uint8_t)inst;
-  v->track = (uint8_t)tr;
-  v->note = (uint8_t)note;
-  v->age = ++age_ctr;
-  v->t = 0;
-  v->gain = vel * (T->volume + 1) * 2;
-  v->per = period_q16(v->inc_t);
-  v->k = v->per >> 10;
-  v->e1 = FULL;
-  if (inst == I_PICK) {
-    pick_start(v, T->tone, vel);
-  } else if (inst == I_BELL) {
-    v->env = FULL;
+  if (!v) {
+    v = alloc();
+  }
+  voice_start(v, tr, inst, note, vel, P->dual ? -(int)P->dual : 0);
+  if (P->dual) {
+    v = alloc();
+    voice_start(v, tr, inst, note, vel, P->dual);
   }
 }
 
 void eng_note_off(int tr, int note) {
-  while (note < 29) {
-    note += 12;
-  }
-  while (note > 103) {
-    note -= 12;
-  }
+  note = note < 12 ? 12 : note > 120 ? 120
+                                     : note;
   for (int i = 0; i < NV; i++) {
     voice_t *v = &vc[i];
-    if (v->state == 1 && v->track == (tr & 3) && v->note == note && v->inst != I_KIT) {
-      v->state = 2;
+    if (v->on && v->gate && v->track == (tr & 3) && v->note == note) {
+      v->gate = 0;
     }
   }
 }
 
 void eng_all_off(void) {
   for (int i = 0; i < NV; i++) {
-    if (vc[i].state == 1 && vc[i].inst != I_KIT) {
-      vc[i].state = 2;
-    }
-  }
-}
-
-/* ---- the instruments: each adds n frames to a mono bus */
-#define OUT(y) \
-  do { \
-    int32_t y_ = (y); \
-    y_ = y_ > 60000 ? 60000 : y_ < -60000 ? -60000 \
-                                          : y_; \
-    bus[i] += (((y_ * (env >> 15)) >> 15) * g) >> 15; \
-  } while (0)
-
-static void r_mono(voice_t *v, int32_t *bus, uint32_t n) {
-  const track_t *T = &song.trk[v->track];
-  int32_t env = v->env, e1 = v->e1, tgt = v->state == 1 ? FULL : 0, g = v->gain;
-  int32_t base = knob_hz(T->tone, 40), y1 = v->s[2], y2 = v->s[3], y3 = v->s[4], y4 = v->s[5], p0 = v->s[0], p1 = v->s[1];
-  uint32_t inc = v->inc, ph = v->ph, ph2 = v->ph2, ph3 = v->ph3;
-  int rd = 22 + (T->length >> 4);
-  for (uint32_t i = 0; i < n; i++) {
-    int32_t x, in, hz, gq, k;
-    env = slew(env, tgt, tgt ? 14 : 19);
-    e1 = slew(e1, 0, rd); /* the filter's envelope: open at the start of the note, then shut */
-    inc = (uint32_t)((int32_t)inc + (((int32_t)v->inc_t - (int32_t)inc) >> 9)); /* the slide */
-    if (!(i & 31u)) {
-      v->k = period_q16(inc) >> 10;
-    }
-    k = v->k;
-    x = dpw(ph, &p0, k) + dpw(ph2, &p1, k);
-    x += (int32_t)ph3 < 0 ? -14000 : 14000; /* the square an octave below */
-    ph += inc, ph2 += inc + (inc >> 8), ph3 += inc >> 1;
-    x >>= 2;
-    hz = base + (((e1 >> 15) * (base * 5 + 600)) >> 15);
-    gq = (hz * 299) >> 7; /* a one-pole's step, Q14 */
-    gq = gq > 15000 ? 15000 : gq;
-    in = x - ((y4 * 9500) >> 12); /* resonance: the fourth pole fed back */
-    in = in > 50000 ? 50000 : in < -50000 ? -50000
-                                          : in;
-    y1 += (gq * (in - y1)) >> 14;
-    y2 += (gq * (y1 - y2)) >> 14;
-    y3 += (gq * (y2 - y3)) >> 14;
-    y4 += (gq * (y3 - y4)) >> 14;
-    OUT(y4 * 2);
-  }
-  v->env = env, v->e1 = e1, v->inc = inc, v->ph = ph, v->ph2 = ph2, v->ph3 = ph3;
-  v->s[0] = p0, v->s[1] = p1, v->s[2] = y1, v->s[3] = y2, v->s[4] = y3, v->s[5] = y4;
-  if (!tgt && env < (1 << 16)) {
-    v->state = 0;
-  }
-}
-
-static void r_pick(voice_t *v, int32_t *bus, uint32_t n) {
-  int16_t *b = ks[v - vc];
-  const track_t *T = &song.trk[v->track];
-  int32_t kb = 16000 - T->tone * 95, g = v->gain, z1 = v->s[0], body = v->s[1], pk = 0;
-  int32_t fb = v->state == 1 ? 32480 + ((T->length * 270) >> 7) : 31700;
-  uint32_t D = (uint32_t)v->per - ((uint32_t)kb << 1), di = D >> 16, w = v->w;
-  int32_t df = (int32_t)((D & 0xFFFFu) >> 1);
-  di = di < 2u ? 2u : di;
-  for (uint32_t i = 0; i < n; i++) {
-    uint32_t i0 = (w - di) & KSM;
-    int32_t y0 = b[i0], y1 = b[(i0 - 1u) & KSM];
-    int32_t y = y0 + (((y1 - y0) * df + 16384) >> 15);
-    int32_t z = y + (((z1 - y) * kb + 16384) >> 15);
-    z1 = y;
-    b[w] = (int16_t)((z * fb + 16384) >> 15);
-    w = (w + 1u) & KSM;
-    body += (y - body) >> 1; /* the pickup and the amp take the edge off */
-    bus[i] += ((body + (body >> 1)) * g) >> 15;
-    pk |= y < 0 ? -y : y;
-  }
-  v->w = (uint16_t)w;
-  v->s[0] = z1, v->s[1] = body;
-  v->quiet = pk < 48 ? v->quiet + n : 0;
-  if (v->quiet > 1500u) {
-    v->state = 0;
-  }
-}
-
-static void r_sync(voice_t *v, int32_t *bus, uint32_t n) {
-  const track_t *T = &song.trk[v->track];
-  int32_t env = v->env, e1 = v->e1, tgt = v->state == 1 ? FULL : 0, g = v->gain, low = v->s[0], band = v->s[1];
-  uint32_t inc = v->inc_t, mph = v->ph, sph = v->ph2;
-  int rd = 22 + (T->length >> 4);
-  for (uint32_t i = 0; i < n; i++) {
-    uint32_t ratio, was = mph;
-    int32_t x;
-    env = slew(env, tgt ? (FULL >> 1) + (e1 >> 1) : 0, tgt ? 14 : 21); /* a blip, then half of it held */
-    e1 = slew(e1, 0, rd);
-    ratio = 300u + (uint32_t)T->tone * 5u + (uint32_t)(((e1 >> 15) * 700) >> 15); /* the slave's pitch over the master's, Q8 */
-    mph += inc;
-    sph += (inc >> 8) * ratio;
-    if (mph < was) { /* the master starts again, and drags the slave back with it */
-      sph = (uint32_t)(((uint64_t)mph * ratio) >> 8);
-    }
-    x = ((int32_t)sph >> 16) >> 2;
-    SVF(low, band, x, 15000, 20000);
-    OUT(low);
-  }
-  v->env = env, v->e1 = e1, v->ph = mph, v->ph2 = sph, v->s[0] = low, v->s[1] = band;
-  if (!tgt && env < (1 << 16)) {
-    v->state = 0;
-  }
-}
-
-static void r_poly(voice_t *v, int32_t *bus, uint32_t n, int strings) {
-  const track_t *T = &song.trk[v->track];
-  int32_t env = v->env, e1 = v->e1, tgt = v->state == 1 ? FULL : 0, g = v->gain, k = v->k;
-  int32_t base = knob_hz(T->tone, strings ? 90 : 50), low = v->s[3], band = v->s[4], p0 = v->s[0], p1 = v->s[1], p2 = v->s[2];
-  uint32_t inc = v->inc_t, ph = v->ph, ph2 = v->ph2, ph3 = v->ph3, t = v->t;
-  int ra = strings ? 26 : 18, rr = (strings ? 25 : 22) + (T->length >> 5);
-  for (uint32_t i = 0; i < n; i++) {
-    int32_t x, hz;
-    env = slew(env, tgt, tgt ? ra : rr);
-    e1 = slew(e1, tgt ? FULL >> 2 : 0, 26);
-    x = dpw(ph, &p0, k) + dpw(ph2, &p1, k);
-    ph += inc, ph2 += inc + (inc >> 7);
-    if (strings) { /* a third saw, and all three wander */
-      x += dpw(ph3, &p2, k);
-      ph3 += inc - (inc >> 7) + (uint32_t)(((int32_t)(inc >> 15) * (fsin(t * 52000u) >> 5)) >> 4);
-      x = (x * 3) >> 4;
-      hz = base;
-    } else { /* a pulse too, and the filter opens with the note */
-      x += (int32_t)(ph3 += inc) < 0x30000000 ? 9000 : -9000;
-      x = (x * 3) >> 4;
-      hz = base + (((e1 >> 15) * (base * 3)) >> 15);
-    }
-    hz = hz > 3300 ? 3300 : hz;
-    SVF(low, band, x, fcoef(hz), strings ? 26000 : 15000);
-    t++;
-    OUT(low);
-  }
-  v->env = env, v->e1 = e1, v->ph = ph, v->ph2 = ph2, v->ph3 = ph3, v->t = t;
-  v->s[0] = p0, v->s[1] = p1, v->s[2] = p2, v->s[3] = low, v->s[4] = band;
-  if (!tgt && env < (1 << 16)) {
-    v->state = 0;
-  }
-}
-
-static void r_choir(voice_t *v, int32_t *bus, uint32_t n) {
-  static const int16_t VOW[5][3] = {{300, 870, 2240}, {570, 840, 2410}, {730, 1090, 2440}, {530, 1840, 2480}, {270, 2290, 3010}}; /* OO OH AH EH EE */
-  const track_t *T = &song.trk[v->track];
-  int vi = T->tone >> 5, vf = T->tone & 31;
-  int32_t f[3], env = v->env, tgt = v->state == 1 ? FULL : 0, g = v->gain, k = v->k, p0 = v->s[0], p1 = v->s[1];
-  uint32_t inc = v->inc_t, ph = v->ph, ph2 = v->ph2, ph3 = v->ph3, t = v->t;
-  for (int j = 0; j < 3; j++) {
-    f[j] = fcoef(VOW[vi][j] + (((VOW[vi + 1][j] - VOW[vi][j]) * vf) >> 5));
-  }
-  for (uint32_t i = 0; i < n; i++) {
-    int32_t x, y, depth = t < 6000u ? 0 : (int32_t)((t - 6000u) >> 6), dv;
-    env = slew(env, tgt, tgt ? 23 : 25 + (T->length >> 5));
-    ph3 += 500000u;
-    dv = ((((int32_t)(inc >> 15) * (fsin(ph3) >> 4)) >> 4) * (depth > 256 ? 256 : depth)) >> 8;
-    x = (dpw(ph, &p0, k) + dpw(ph2, &p1, k)) >> 4;
-    x += noise() >> 8;
-    ph += inc + (uint32_t)dv;
-    ph2 += inc + (uint32_t)dv + (inc >> 8);
-    SVF(v->s[2], v->s[3], x, f[0], 4000);
-    SVF(v->s[4], v->s[5], x, f[1], 4000);
-    SVF(v->s[6], v->s[7], x, f[2], 5000);
-    y = ((v->s[3] + ((v->s[5] * 3) >> 2) + (v->s[7] >> 1)) * 3) >> 1;
-    t++;
-    OUT(y);
-  }
-  v->env = env, v->ph = ph, v->ph2 = ph2, v->ph3 = ph3, v->t = t, v->s[0] = p0, v->s[1] = p1;
-  if (!tgt && env < (1 << 16)) {
-    v->state = 0;
-  }
-}
-
-static void r_bell(voice_t *v, int32_t *bus, uint32_t n) {
-  const track_t *T = &song.trk[v->track];
-  int32_t env = v->env, e1 = v->e1, g = v->gain, depth = 14 + (T->tone >> 2);
-  int rd = 25 + (T->length >> 4);
-  uint32_t inc = v->inc_t, ph = v->ph, ph2 = v->ph2;
-  for (uint32_t i = 0; i < n; i++) {
-    int32_t m, y, mult;
-    env = slew(env, 0, v->state == 1 ? rd : rd - 3);
-    e1 = slew(e1, 0, 23);
-    mult = (((e1 >> 15) + 5000) * depth) >> 5;
-    m = fsin(ph2);
-    ph2 += inc * 3u + (inc >> 1);
-    y = (fsin(ph + (uint32_t)(m * mult)) * 5) >> 4;
-    ph += inc;
-    OUT(y);
-  }
-  v->env = env, v->e1 = e1, v->ph = ph, v->ph2 = ph2;
-  if (env < (1 << 16)) {
-    v->state = 0;
-  }
-}
-
-/* the tambourine: energy put in by the shake leaks away; while it lasts, a few of its jingles collide each
- * moment, and every collision rings three resonances (PhISEM) */
-static void r_shake(voice_t *v, int32_t *bus, uint32_t n) {
-  static const uint16_t F[3] = {2300, 5600, 8100}, R[3] = {31457, 32440, 32440};
-  int32_t a1[3], a2[3], g = v->gain >> 1, shake = v->e1, lvl = v->e2;
-  for (int j = 0; j < 3; j++) { /* y = x + 2 r cos(w) y1 - r^2 y2, the coefficients in Q13 */
-    int32_t c = fsin(hz_inc(F[j]) + 0x40000000u);
-    a1[j] = ((R[j] * c) >> 15) >> 1;
-    a2[j] = ((R[j] * R[j]) >> 15) >> 2;
-  }
-  for (uint32_t i = 0; i < n; i++) {
-    int32_t x, out = 0;
-    shake = slew(shake, 0, 23);
-    if ((uint32_t)(noise() & 1023) < 32u) {
-      lvl += shake >> 4;
-      lvl = lvl > FULL ? FULL : lvl;
-    }
-    lvl -= lvl >> 4;
-    x = (noise() * (lvl >> 16)) >> 15;
-    for (int j = 0; j < 3; j++) {
-      int32_t y = x + ((a1[j] * v->s[2 * j]) >> 13) - ((a2[j] * v->s[2 * j + 1]) >> 13);
-      y = y > 120000 ? 120000 : y < -120000 ? -120000
-                                            : y;
-      v->s[2 * j + 1] = v->s[2 * j];
-      v->s[2 * j] = y;
-      out += y;
-    }
-    out = out > 60000 ? 60000 : out < -60000 ? -60000
-                                             : out;
-    bus[i] += (out * g) >> 14;
-  }
-  v->e1 = shake, v->e2 = lvl;
-  if (shake < (1 << 15) && lvl < (1 << 15)) {
-    v->state = 0;
-  }
-}
-
-static void r_kit(voice_t *v, int32_t *bus, uint32_t n) {
-  const kit_t *K = &KIT[v->kit];
-  int32_t g = v->gain, e1 = v->e1, e2 = v->e2, e3 = v->e3, low = v->s[0], band = v->s[1];
-  int psh = K->ps >> 1, nsh = K->ns >> 1;
-  if (v->kit == K_TAMB) {
-    r_shake(v, bus, n);
-    return;
-  }
-  for (uint32_t i = 0; i < n; i++) {
-    int32_t y = 0;
-    if (v->gapc && --v->gapc == 0) {
-      kit_trig(v, K);
-      e1 = e2 = e3 = FULL;
-      if (--v->flam) {
-        v->gapc = K->gap * 44u;
-      }
-    }
-    if (K->tl) {
-      int32_t t;
-      e1 = slew(e1, 0, K->td);
-      v->inc = (uint32_t)((int32_t)v->inc + (((int32_t)v->inc_t - (int32_t)v->inc) >> psh));
-      if (K->wave == 0) {
-        t = fsin(v->ph);
-      } else if (K->wave == 1) {
-        t = (int32_t)v->ph < 0 ? -20000 : 20000;
-      } else {
-        int32_t m = fsin(v->ph2);
-        e3 = slew(e3, 0, K->fd);
-        v->ph2 += (v->inc >> 2) * K->fm;
-        t = fsin(v->ph + (uint32_t)(m * (((e3 >> 15) * K->fi) >> 7)));
-      }
-      v->ph += v->inc;
-      y = (t * (((e1 >> 15) * K->tl) >> 8)) >> 15;
-    }
-    if (K->nl) {
-      int32_t nz = noise(), nn;
-      e2 = slew(e2, 0, K->nd);
-      v->nf += (v->nf_t - v->nf) >> nsh;
-      if (K->nm == 2) {
-        int32_t a = (v->nf >> 8) * 4;
-        low += ((nz - low) * (a > 26000 ? 26000 : a)) >> 15;
-        nn = nz - low;
-      } else {
-        int32_t f = fcoef(v->nf >> 8), x = nz >> 2;
-        SVF(low, band, x, f, (int32_t)K->nq << 7);
-        nn = K->nm ? band : low;
-      }
-      y += (nn * (((e2 >> 15) * K->nl) >> 8)) >> (K->nm == 2 ? 15 : 14);
-    }
-    y = y > 60000 ? 60000 : y < -60000 ? -60000
-                                       : y;
-    bus[i] += (y * (g >> 1)) >> 14;
-  }
-  v->e1 = e1, v->e2 = e2, v->e3 = e3, v->s[0] = low, v->s[1] = band;
-  if (!v->flam && !v->gapc && (!K->tl || e1 < (1 << 17)) && (!K->nl || e2 < (1 << 17))) {
-    v->state = 0;
+    vc[i].gate = 0;
   }
 }
 
@@ -667,7 +416,7 @@ static void effects(const int32_t *syn, const int32_t *drm, int32_t *out, uint32
   fx.quiet = rs ? 0 : fx.quiet + n;
   reverb = fx.quiet < 300000u; /* its tail is gone a few seconds after SPACE reaches 0: skip the work */
   for (uint32_t i = 0; i < n; i++) {
-    int32_t s = (syn[i] * 7) >> 4, dr = (drm[i] * 7) >> 4, x, d, l = 0, r = 0, cl = 0, cr = 0, ad;
+    int32_t s = (syn[i] * 5) >> 4, dr = (drm[i] * 5) >> 4, x, d, l = 0, r = 0, cl = 0, cr = 0, ad;
     s = s > 65000 ? 65000 : s < -65000 ? -65000
                                        : s;
     dr = dr > 65000 ? 65000 : dr < -65000 ? -65000
@@ -748,41 +497,41 @@ static void effects(const int32_t *syn, const int32_t *drm, int32_t *out, uint32
   }
 }
 
+
 void eng_render(int32_t *out, uint32_t frames) {
   static int32_t syn[CHUNK], drm[CHUNK];
+  static float dry[CHUNK], rev[CHUNK], dly[CHUNK];
   while (frames) {
-    uint32_t n = frames > CHUNK ? CHUNK : frames;
+    uint32_t n = frames > CHUNK ? CHUNK : frames, done = 0;
     for (uint32_t i = 0; i < n; i++) {
       syn[i] = drm[i] = 0;
     }
-    for (int j = 0; j < NV; j++) {
-      voice_t *v = &vc[j];
-      if (!v->state) {
-        continue;
+    while (done < n) { /* the voices, a control block (16 frames) or what is left of one at a time */
+      uint32_t m = CTL - ctl_pos < n - done ? CTL - ctl_pos : n - done;
+      for (int j = 0; j < NV; j++) {
+        voice_t *v = &vc[j];
+        if (!v->on) {
+          continue;
+        }
+        if (!ctl_pos || v->fresh) {
+          v->fresh = 0;
+          voice_block(v, j);
+        }
+        if (v->on) {
+          voice_render(v, syn + done, ctl_pos, m);
+        }
       }
-      switch (v->inst) {
-        case I_MONO:
-          r_mono(v, syn, n);
-          break;
-        case I_PICK:
-          r_pick(v, syn, n);
-          break;
-        case I_SYNC:
-          r_sync(v, syn, n);
-          break;
-        case I_POLY:
-        case I_STRINGS:
-          r_poly(v, syn, n, v->inst == I_STRINGS);
-          break;
-        case I_CHOIR:
-          r_choir(v, syn, n);
-          break;
-        case I_BELL:
-          r_bell(v, syn, n);
-          break;
-        default:
-          r_kit(v, drm, n);
-          break;
+      ctl_pos = (ctl_pos + m) % CTL;
+      done += m;
+    }
+    if (d8_ready && drum808_active(&d8)) {
+      for (uint32_t i = 0; i < n; i++) {
+        dry[i] = rev[i] = dly[i] = 0.0f;
+      }
+      drum808_render(&d8, dry, rev, dly, (int)n);
+      for (uint32_t i = 0; i < n; i++) {
+        float y = dry[i] * (float)d8_gain;
+        drm[i] = (int32_t)(y > 60000.0f ? 60000.0f : y < -60000.0f ? -60000.0f : y);
       }
     }
     if (ck.env > (1 << 14)) {
@@ -800,6 +549,6 @@ void eng_render(int32_t *out, uint32_t frames) {
 
 void eng_init(void) {
   for (int i = 0; i < NV; i++) {
-    voice_clear(&vc[i]);
+    vc[i].on = 0;
   }
 }

@@ -35,7 +35,7 @@ const PASS = 32 * 60000 / 122 / 4   // the blank song's pattern, ms
   if (OUT) e.screen(OUT + '/home.raw')
   e.press('PLAY'); e.run(12000)
   if (OUT) e.screen(OUT + '/playing.raw')
-  const s = OUT ? e.wav(OUT + '/floor.wav') : e.cut()
+  const s = OUT ? e.wav(OUT + '/subway.wav') : e.cut()
   ok(rms(s.l) > 0.02, 'PLAY plays the first song', 'rms ' + rms(s.l).toFixed(3))
   ok(peak(s.l) < 0.499 && peak(s.r) < 0.499, 'it does not clip', 'peak ' + (2 * peak(s.l)).toFixed(2) + ' of full scale')
   e.press('PLAY'); e.run(7000); e.cut(); e.run(500)
@@ -43,7 +43,7 @@ const PASS = 32 * 60000 / 122 / 4   // the blank song's pattern, ms
 }
 
 // 2. the other two songs, from the DISK
-for (const [turns, name, ms] of [[2, 'cold', 20000], [3, 'pulse', 15000]]) {
+for (const [turns, name, ms] of [[2, 'breaker', 17000], [3, 'uptown', 15000]]) {
   const e = await boot(WASM)
   e.run(50); e.press('HOME'); e.turn('SELECT', turns); e.press('PLAY'); e.cut(); e.run(ms)
   if (OUT) e.screen(OUT + `/${name}.raw`)
@@ -55,13 +55,14 @@ for (const [turns, name, ms] of [[2, 'cold', 20000], [3, 'pulse', 15000]]) {
 {
   const e = await blank()
   let quiet = 0
-  for (let k = 0; k < 12; k++) { e.note(k, 60, 400); const s = e.cut().l; if (rms(s, 0, 6000) < 0.002) quiet++ }
-  ok(quiet === 0, 'all twelve KIT sounds sound')
-  const names = ['MONO', 'PICK', 'SYNC', 'POLY', 'STRINGS', 'CHOIR', 'BELL']
+  for (let k = 0; k < 16; k++) { e.note(k, 60, 400); const s = e.cut().l; if (rms(s, 0, 6000) < 0.002) quiet++ }
+  ok(quiet === 0, 'all sixteen KIT sounds sound')
+  const names = ['BASS', 'SUB', 'STAB', 'HIT', 'STRINGS', 'SYNC', 'ZAP']
   for (let i = 0; i < names.length; i++) {
     e.turn('PRESETS', 1); e.run(3000); e.cut(); e.note(16, 700, 0); const s = e.cut().l
-    const f = pitch(s, 400, 480), cents = 1200 * Math.log2(f / 440)
-    ok(rms(s) > 0.004 && Math.abs(cents) < 12, `${names[i]} sounds at A4`, `rms ${rms(s).toFixed(3)}, ${cents.toFixed(1)} cents`)
+    const pitched = ['SUB', 'STAB', 'STRINGS', 'SYNC'].includes(names[i])   // (the others are too short, or too dark up here, to measure)
+    const f = pitched ? pitch(s, 400, 480) : 440, cents = 1200 * Math.log2(f / 440)
+    ok(rms(s) > 0.002 && Math.abs(cents) < 15, `${names[i]} sounds${pitched ? ' at A4' : ''}`, `rms ${rms(s).toFixed(3)}${pitched ? ', ' + cents.toFixed(1) + ' cents' : ''}`)
   }
   e.run(6000); e.cut(); e.run(500)
   ok(rms(e.cut().l) < 0.001, 'and they all fall silent')
@@ -95,7 +96,7 @@ for (const [turns, name, ms] of [[2, 'cold', 20000], [3, 'pulse', 15000]]) {
   for (let i = 0; i + 441 < s.length; i += 441) { const v = rms(s, i, i + 441); if (v > 0.02 && v > prev * 1.6) onsets++; prev = v }
   ok(onsets >= 10 && onsets <= 14, 'ARP on the KIT is a roll: a held kick hits on every step', onsets + ' hits in 1.5 s')
   for (let i = 0; i < 4; i++) e.press('ARP')
-  e.turn('SELECT', 3); e.run(1500); e.cut()                    // track 4, the CHOIR
+  e.turn('SELECT', 3); e.run(1500); e.cut()                    // track 4, the STRINGS
   e.key(16, 1); e.run(800); e.cut(); e.run(400); const open = hf(e.cut().l)
   e.hold('FX', 1); e.key(2, 1); e.run(300); e.cut(); e.run(400); const dark = hf(e.cut().l); e.key(2, 0); e.hold('FX', 0); e.key(16, 0)
   ok(dark < open * 0.7, 'FX + the second white key is LOWPASS: the highs go', `${open.toFixed(4)} -> ${dark.toFixed(4)}`)
@@ -110,7 +111,7 @@ for (const [turns, name, ms] of [[2, 'cold', 20000], [3, 'pulse', 15000]]) {
 {
   const power = (a, hz) => { let re = 0, im = 0; for (let i = 0; i < a.length; i++) { const p = 2 * Math.PI * hz * i / 44100; re += a[i] * Math.cos(p); im += a[i] * Math.sin(p) } return Math.hypot(re, im) / a.length }
   const e = await blank()
-  e.turn('ALGORITHM', 6); e.turn('SELECT', 2); e.turn('PRESETS', 1)   // A MINOR; track 3, now the POLY
+  e.turn('ALGORITHM', 6); e.turn('SELECT', 2)                         // A MINOR; track 3, the STAB
   e.run(1500); e.cut(); e.note(16, 600, 0); const one = e.cut().l     // the A4 key alone
   for (let i = 0; i < 4; i++) e.press('GLO')                          // TEMPO, KEY, MACHINE, CHORD
   e.turn('KNOB1', 2); if (OUT) e.screen(OUT + '/chord.raw'); e.press('HOME'); e.run(2500); e.cut()

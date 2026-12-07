@@ -10,16 +10,16 @@
 #define POLY 4 /* notes a step, a track */
 
 enum { I_KIT,
-       I_MONO,
-       I_PICK,
-       I_SYNC,
-       I_POLY,
+       I_BASS,
+       I_SUB,
+       I_STAB,
+       I_HIT,
        I_STRINGS,
-       I_CHOIR,
-       I_BELL,
+       I_SYNC,
+       I_ZAP,
        I_COUNT };
 
-#define KIT_SOUNDS 12
+#define KIT_SOUNDS 16
 enum { FX_STUTTER = 1,
        FX_LOWPASS = 2,
        FX_HIPASS = 4,
@@ -63,7 +63,7 @@ typedef struct {
 } song_t;
 
 #define SONG_MAGIC 0x4Du
-#define SONG_VERSION 1u
+#define SONG_VERSION 2u
 
 extern song_t song;
 
